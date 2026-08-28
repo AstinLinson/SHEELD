@@ -1,7 +1,17 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../services/ble_manager.dart';
+import '../theme/app_theme.dart';
+import '../widgets/ring_gauge.dart';
+import '../widgets/sparkline.dart';
+
+/// What the dashboard is currently telling the wearer, derived from
+/// BLE connection state + the latest sensor packet (if any).
+enum _Mode { offline, waiting, calibrating, alert, safe }
+
+const _historyLength = 24;
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -10,79 +20,71 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen>
-    with TickerProviderStateMixin {
+class _DashboardScreenState extends State<DashboardScreen> with SingleTickerProviderStateMixin {
   final _ble = BleManager.instance;
 
   SensorPacket? _latest;
-  BleState      _bleState = BleState.idle;
-  DateTime?     _lastUpdate;
+  BleState _bleState = BleState.idle;
+  DateTime? _lastUpdate;
+
+  final List<double> _rfHistory = [];
+  final List<double> _tempHistory = [];
 
   StreamSubscription? _packetSub;
   StreamSubscription? _stateSub;
+  Timer? _tickTimer;
 
-  // Alert pulse animation
-  late AnimationController _pulseCtrl;
-  late Animation<double>   _pulseAnim;
-
-  // Confidence bar animation
-  late AnimationController _barCtrl;
-  late Animation<double>   _barAnim;
+  late final AnimationController _sweepCtrl;
 
   @override
   void initState() {
     super.initState();
-
-    _pulseCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 900),
-    )..repeat(reverse: true);
-    _pulseAnim = Tween(begin: 0.6, end: 1.0).animate(
-      CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut),
-    );
-
-    _barCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 600));
-    _barAnim = Tween(begin: 0.0, end: 0.0).animate(
-      CurvedAnimation(parent: _barCtrl, curve: Curves.easeOut),
-    );
+    _sweepCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 2300))..repeat();
 
     _packetSub = _ble.packets.listen(_onPacket);
-    _stateSub  = _ble.states.listen(_onState);
+    _stateSub = _ble.states.listen((s) => setState(() => _bleState = s));
+    _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
 
     _requestPermissionsAndScan();
   }
 
   Future<void> _requestPermissionsAndScan() async {
-    await [
-      Permission.bluetoothScan,
-      Permission.bluetoothConnect,
-      Permission.location,
-    ].request();
+    await [Permission.bluetoothScan, Permission.bluetoothConnect, Permission.location].request();
     _ble.startScan();
   }
 
   void _onPacket(SensorPacket p) {
     setState(() {
-      _latest    = p;
+      _latest = p;
       _lastUpdate = DateTime.now();
-      // Animate confidence bar to new value
-      _barAnim = Tween(begin: _barAnim.value, end: p.confidence)
-          .animate(CurvedAnimation(parent: _barCtrl, curve: Curves.easeOut));
-      _barCtrl.forward(from: 0);
+      _pushHistory(_rfHistory, p.rf.toDouble());
+      _pushHistory(_tempHistory, p.temperature);
     });
   }
 
-  void _onState(BleState s) {
-    setState(() => _bleState = s);
+  void _pushHistory(List<double> history, double value) {
+    history.add(value);
+    if (history.length > _historyLength) history.removeAt(0);
   }
 
   @override
   void dispose() {
     _packetSub?.cancel();
     _stateSub?.cancel();
-    _pulseCtrl.dispose();
-    _barCtrl.dispose();
+    _tickTimer?.cancel();
+    _sweepCtrl.dispose();
     super.dispose();
+  }
+
+  _Mode get _mode {
+    if (_bleState != BleState.connected) return _Mode.offline;
+    final p = _latest;
+    if (p == null) return _Mode.waiting;
+    if (p.scan == 'baseline') return _Mode.calibrating;
+    if (p.isAlert) return _Mode.alert;
+    return _Mode.safe;
   }
 
   String get _lastUpdateText {
@@ -92,335 +94,427 @@ class _DashboardScreenState extends State<DashboardScreen>
     return '${diff}s ago';
   }
 
-  String get _bleStateText {
+  String get _connectionText {
     switch (_bleState) {
-      case BleState.idle:         return 'Idle';
-      case BleState.scanning:     return 'Scanning...';
-      case BleState.connecting:   return 'Connecting...';
-      case BleState.connected:    return 'Connected';
-      case BleState.disconnected: return 'Disconnected – Retrying...';
-    }
-  }
-
-  Color get _bleStateColor {
-    switch (_bleState) {
-      case BleState.connected:    return const Color(0xFF22c55e);
-      case BleState.disconnected: return const Color(0xFFef4444);
+      case BleState.idle:
+        return 'Idle';
       case BleState.scanning:
-      case BleState.connecting:   return const Color(0xFFf59e0b);
-      default:                    return const Color(0xFF64748b);
+        return 'Scanning…';
+      case BleState.connecting:
+        return 'Connecting…';
+      case BleState.connected:
+        return 'Connected';
+      case BleState.disconnected:
+        return 'Disconnected — retrying…';
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isAlert    = _latest?.isAlert ?? false;
-    final confidence = _latest?.confidence ?? 0.0;
-    final pct        = (confidence * 100).toInt();
+    final mode = _mode;
+    final confidence = (_latest?.confidence ?? 0.0).clamp(0.0, 1.0);
 
-    const bgColor      = Color(0xFF0a0c12);
-    const cardColor    = Color(0xFF181c2a);
-    const borderColor  = Color(0x12ffffff);
-    final safeColor    = const Color(0xFF22c55e);
-    final alertColor   = const Color(0xFFef4444);
-    final statusColor  = isAlert ? alertColor : safeColor;
+    final ringColor = switch (mode) {
+      _Mode.safe || _Mode.waiting => AppColors.pinkLight,
+      _Mode.calibrating => AppColors.pink,
+      _Mode.alert => AppColors.pinkDeep,
+      _Mode.offline => AppColors.offline,
+    };
+    final heroIcon = switch (mode) {
+      _Mode.offline => Icons.bluetooth_disabled_rounded,
+      _Mode.waiting => Icons.hourglass_top_rounded,
+      _Mode.calibrating => Icons.track_changes_rounded,
+      _Mode.alert => Icons.warning_rounded,
+      _Mode.safe => Icons.verified_rounded,
+    };
+    final headline = switch (mode) {
+      _Mode.offline => 'Device Offline',
+      _Mode.waiting => 'Waiting for Sensor Data',
+      _Mode.calibrating => 'Learning This Room',
+      _Mode.alert => 'Anomaly Detected',
+      _Mode.safe => 'No Threats Detected',
+    };
+    final subtext = switch (mode) {
+      _Mode.offline => 'Lost connection to the SHEELD device. Reconnect to resume monitoring.',
+      _Mode.waiting => 'Connected — waiting for the first sensor packet.',
+      _Mode.calibrating => 'Hold the device steady while SHEELD records a baseline for this room.',
+      _Mode.alert => 'RF signal deviates sharply from baseline — scan the immediate area.',
+      _Mode.safe => 'Readings match the recorded baseline for this room.',
+    };
+    final chipText = switch (mode) {
+      _Mode.offline => 'SIGNAL LOST',
+      _Mode.waiting => null,
+      _Mode.calibrating => 'RECORDING…',
+      _Mode.alert || _Mode.safe => '${(confidence * 100).round()}% CONFIDENCE',
+    };
+    final chipSolid = mode == _Mode.alert;
+
+    final scanText = switch (mode) {
+      _Mode.offline => 'SCAN PAUSED',
+      _Mode.waiting => 'AWAITING DATA',
+      _Mode.calibrating => 'BASELINE SCAN',
+      _Mode.alert || _Mode.safe => 'ACTIVE SCAN',
+    };
+    final scanSolid = mode == _Mode.alert;
+    final scanBg = mode == _Mode.offline ? AppColors.offlineTile : (scanSolid ? AppColors.pinkDeep : AppColors.pinkPale);
+    final scanFg = mode == _Mode.offline ? AppColors.offline : (scanSolid ? Colors.white : AppColors.pinkDeep);
+
+    final showReconnect = _bleState == BleState.disconnected || _bleState == BleState.idle;
 
     return Scaffold(
-      backgroundColor: bgColor,
-      body: SafeArea(
-        child: CustomScrollView(
-          slivers: [
-            // ---- HEADER ----
-            SliverAppBar(
-              backgroundColor: const Color(0xFF12151f),
-              pinned: true,
-              elevation: 0,
-              title: Row(
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: Image.asset(
-                      'assets/logo.png',
-                      width: 34,
-                      height: 34,
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) {
-                        // Fallback text if logo.png is missing
-                        return Container(
-                          width: 34, height: 34,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF4f6ef7),
-                            borderRadius: BorderRadius.circular(10),
-                            boxShadow: [BoxShadow(color: const Color(0x5f4f6ef7), blurRadius: 16)],
-                          ),
-                          child: const Center(
-                            child: Text('S', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 17)),
-                          ),
-                        );
-                      },
+      backgroundColor: AppColors.cream,
+      body: Column(
+        children: [
+          _Header(connectionText: _connectionText, connected: _bleState == BleState.connected),
+          Expanded(
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned(
+                  top: -22,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      color: AppColors.card,
+                      borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  const Text(
-                    'SHEELD',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 3,
-                    ),
-                  ),
-                  const Spacer(),
-                  Text(
-                    'HIDDEN CAMERA DETECTOR',
-                    style: TextStyle(color: Colors.white.withOpacity(0.3), fontSize: 9, letterSpacing: 1),
-                  ),
-                ],
-              ),
-            ),
-
-            // ---- BODY ----
-            SliverPadding(
-              padding: const EdgeInsets.all(16),
-              sliver: SliverList(
-                delegate: SliverChildListDelegate([
-
-                  // ---- STATUS CARD ----
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 400),
-                    decoration: BoxDecoration(
-                      color: cardColor,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: statusColor.withOpacity(0.25),
-                        width: 1.5,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: statusColor.withOpacity(isAlert ? 0.25 : 0.1),
-                          blurRadius: isAlert ? 40 : 20,
-                          spreadRadius: isAlert ? 4 : 0,
-                        ),
-                      ],
-                    ),
-                    padding: const EdgeInsets.all(28),
-                    child: Column(
-                      children: [
-                        // Status indicator
-                        Text(
-                          'DETECTION STATUS',
-                          style: TextStyle(
-                            color: Colors.white.withOpacity(0.35),
-                            fontSize: 10,
-                            letterSpacing: 3,
+                    child: SingleChildScrollView(
+                      padding: EdgeInsets.fromLTRB(18, 20, 18, MediaQuery.of(context).padding.bottom + 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text('DETECTION STATUS', style: AppText.label()),
+                              _Pill(text: scanText, bg: scanBg, fg: scanFg),
+                            ],
                           ),
-                        ),
-                        const SizedBox(height: 14),
-
-                        // Badge
-                        if (isAlert)
-                          FadeTransition(
-                            opacity: _pulseAnim,
-                            child: _statusBadge('⚠ ALERT', alertColor),
-                          )
-                        else
-                          _statusBadge('● SAFE', safeColor),
-
-                        const SizedBox(height: 28),
-
-                        // Confidence
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              'CONFIDENCE',
-                              style: TextStyle(color: Colors.white.withOpacity(0.4), fontSize: 10, letterSpacing: 2),
-                            ),
-                            AnimatedBuilder(
-                              animation: _barAnim,
-                              builder: (_, __) => Text(
-                                '${(_barAnim.value * 100).toInt()}%',
-                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 15),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-
-                        // Bar
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(99),
-                          child: Container(
-                            height: 8,
-                            color: Colors.white.withOpacity(0.07),
-                            child: AnimatedBuilder(
-                              animation: _barAnim,
-                              builder: (_, __) => FractionallySizedBox(
-                                alignment: Alignment.centerLeft,
-                                widthFactor: _barAnim.value.clamp(0.0, 1.0),
-                                child: Container(
-                                  decoration: BoxDecoration(
-                                    gradient: LinearGradient(
-                                      colors: _barAnim.value > 0.6
-                                          ? [const Color(0xFFf59e0b), alertColor]
-                                          : [safeColor, const Color(0xFF4f6ef7)],
-                                    ),
-                                  ),
+                          const SizedBox(height: 4),
+                          _Hero(
+                            mode: mode,
+                            icon: heroIcon,
+                            ringColor: ringColor,
+                            progress: confidence,
+                            headline: headline,
+                            subtext: subtext,
+                            chipText: chipText,
+                            chipSolid: chipSolid,
+                            sweepCtrl: _sweepCtrl,
+                            onReconnect: showReconnect ? _requestPermissionsAndScan : null,
+                          ),
+                          const SizedBox(height: 14),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _SensorTile(
+                                  filled: true,
+                                  icon: Icons.sensors_rounded,
+                                  label: 'RF Signal',
+                                  value: _latest != null ? '${_latest!.rf}' : '—',
+                                  unit: 'ADC units',
+                                  history: _rfHistory,
+                                  sparkColor: mode == _Mode.alert ? AppColors.pinkDeep : AppColors.pink,
                                 ),
                               ),
-                            ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: _SensorTile(
+                                  filled: false,
+                                  icon: Icons.device_thermostat_rounded,
+                                  label: 'Thermal',
+                                  value: _latest != null ? _latest!.temperature.toStringAsFixed(1) : '—',
+                                  unit: '°C · live',
+                                  history: _tempHistory,
+                                  sparkColor: AppColors.pink,
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 14),
-
-                  // ---- RF + TEMP GRID ----
-                  Row(
-                    children: [
-                      Expanded(child: _sensorCard('📡', 'RF SIGNAL', '${_latest?.rf ?? '---'}', 'ADC units')),
-                      const SizedBox(width: 12),
-                      Expanded(child: _sensorCard('🌡', 'TEMPERATURE', _latest != null ? '${_latest!.temperature.toStringAsFixed(1)}' : '---', '°C')),
-                    ],
-                  ),
-
-                  const SizedBox(height: 14),
-
-                  // ---- BLE STATUS CARD ----
-                  Container(
-                    decoration: BoxDecoration(
-                      color: cardColor,
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: borderColor),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-                    child: Row(
-                      children: [
-                        // Dot
-                        Container(
-                          width: 10, height: 10,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: _bleStateColor,
-                            boxShadow: [BoxShadow(color: _bleStateColor.withOpacity(0.5), blurRadius: 8)],
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('BLE Status', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 13)),
-                            Text(_bleStateText, style: TextStyle(color: _bleStateColor, fontSize: 12)),
-                          ],
-                        ),
-                        const Spacer(),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text('LAST UPDATE', style: TextStyle(color: Colors.white.withOpacity(0.3), fontSize: 9, letterSpacing: 1)),
-                            StatefulBuilder(
-                              builder: (_, set) {
-                                // Refresh every second for "Xs ago" timer
-                                Future.delayed(const Duration(seconds: 1), () { if (mounted) set(() {}); });
-                                return Text(
-                                  _lastUpdateText,
-                                  style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w500),
-                                );
-                              },
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 14),
-
-                  // ---- SCAN STATE ----
-                  if (_latest != null)
-                    Container(
-                      decoration: BoxDecoration(
-                        color: cardColor,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: borderColor),
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                      child: Row(
-                        children: [
-                          Text('SCAN MODE', style: TextStyle(color: Colors.white.withOpacity(0.35), fontSize: 10, letterSpacing: 2)),
-                          const Spacer(),
-                          Text(
-                            (_latest!.scan).toUpperCase(),
-                            style: TextStyle(
-                              color: _latest!.scan == 'active' ? safeColor : const Color(0xFFf59e0b),
-                              fontWeight: FontWeight.w700,
-                              fontSize: 12,
-                              letterSpacing: 1,
+                          const SizedBox(height: 4),
+                          Container(
+                            decoration: BoxDecoration(border: Border(top: BorderSide(color: AppColors.line))),
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(shape: BoxShape.circle, color: ringColor),
+                                ),
+                                const SizedBox(width: 10),
+                                Text(_connectionText, style: AppText.body(size: 11.5, weight: FontWeight.w600, color: AppColors.ink)),
+                                const Spacer(),
+                                Text('Last packet', style: AppText.label(size: 9, spacing: 1)),
+                                const SizedBox(width: 6),
+                                Text(_lastUpdateText, style: AppText.mono(size: 10.5, color: AppColors.inkFaint)),
+                              ],
                             ),
                           ),
                         ],
                       ),
                     ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
-                  const SizedBox(height: 28),
+class _Header extends StatelessWidget {
+  final String connectionText;
+  final bool connected;
 
-                  // Reconnect button (shown only when disconnected)
-                  if (_bleState == BleState.disconnected || _bleState == BleState.idle)
-                    SizedBox(
-                      width: double.infinity,
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF4f6ef7),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+  const _Header({required this.connectionText, required this.connected});
+
+  @override
+  Widget build(BuildContext context) {
+    final topPad = MediaQuery.of(context).padding.top;
+    return Container(
+      padding: EdgeInsets.fromLTRB(20, topPad + 10, 20, 34),
+      decoration: const BoxDecoration(
+        gradient: AppColors.headerGradient,
+        borderRadius: BorderRadius.vertical(bottom: Radius.circular(30)),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              shape: BoxShape.circle,
+              boxShadow: [BoxShadow(color: Colors.white.withOpacity(0.35), blurRadius: 0, spreadRadius: 3)],
+            ),
+            child: const Icon(Icons.shield_rounded, color: AppColors.pinkDeep, size: 21),
+          ),
+          const SizedBox(width: 11),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('SHEELD', style: AppText.display(size: 18, weight: FontWeight.w700, color: Colors.white)),
+              Text(
+                'HIDDEN DEVICE SCANNER',
+                style: AppText.label(size: 8.5, color: Colors.white.withOpacity(0.78)),
+              ),
+            ],
+          ),
+          const Spacer(),
+          Container(
+            padding: const EdgeInsets.fromLTRB(8, 6, 10, 6),
+            decoration: BoxDecoration(color: Colors.white.withOpacity(0.2), borderRadius: BorderRadius.circular(999)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Opacity(
+                  opacity: connected ? 1 : 0.35,
+                  child: Container(width: 7, height: 7, decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white)),
+                ),
+                const SizedBox(width: 6),
+                Text(connectionText, style: AppText.label(size: 10, spacing: 0.4, color: Colors.white)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Hero extends StatelessWidget {
+  final _Mode mode;
+  final IconData icon;
+  final Color ringColor;
+  final double progress;
+  final String headline;
+  final String subtext;
+  final String? chipText;
+  final bool chipSolid;
+  final AnimationController sweepCtrl;
+  final VoidCallback? onReconnect;
+
+  const _Hero({
+    required this.mode,
+    required this.icon,
+    required this.ringColor,
+    required this.progress,
+    required this.headline,
+    required this.subtext,
+    required this.chipText,
+    required this.chipSolid,
+    required this.sweepCtrl,
+    required this.onReconnect,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final indeterminate = mode == _Mode.calibrating || mode == _Mode.waiting;
+    final showSweep = mode == _Mode.calibrating;
+
+    return Column(
+      children: [
+        SizedBox(
+          width: 126,
+          height: 126,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              if (showSweep)
+                AnimatedBuilder(
+                  animation: sweepCtrl,
+                  builder: (context, _) => Transform.rotate(
+                    angle: sweepCtrl.value * 2 * math.pi,
+                    child: Container(
+                      width: 140,
+                      height: 140,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: SweepGradient(
+                          colors: [Colors.transparent, AppColors.pink.withOpacity(0.6), Colors.transparent],
+                          stops: const [0.0, 0.12, 0.32],
                         ),
-                        onPressed: _requestPermissionsAndScan,
-                        child: const Text('SCAN FOR SHEELD', style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: 2)),
                       ),
                     ),
-                ]),
+                  ),
+                ),
+              RingGauge(
+                progress: progress,
+                indeterminate: indeterminate,
+                color: ringColor,
+                trackColor: AppColors.lineStrong,
+                center: Icon(icon, size: 42, color: ringColor),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        Text(headline, textAlign: TextAlign.center, style: AppText.display()),
+        const SizedBox(height: 6),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 260),
+          child: Text(subtext, textAlign: TextAlign.center, style: AppText.body()),
+        ),
+        if (chipText != null) ...[
+          const SizedBox(height: 14),
+          _Pill(
+            text: chipText!,
+            bg: chipSolid ? AppColors.pinkDeep : Colors.transparent,
+            fg: chipSolid ? Colors.white : AppColors.inkSoft,
+            outline: !chipSolid,
+            mono: true,
+          ),
+        ],
+        if (onReconnect != null) ...[
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: onReconnect,
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: Text('Reconnect to SHEELD', style: AppText.body(size: 12.5, weight: FontWeight.w700, color: Colors.white)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.pink,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
               ),
             ),
-          ],
-        ),
-      ),
+          ),
+        ],
+      ],
     );
   }
+}
 
-  Widget _statusBadge(String text, Color color) {
-    return Text(
-      text,
-      style: TextStyle(
-        color: color,
-        fontSize: 44,
-        fontWeight: FontWeight.w900,
-        letterSpacing: 4,
-        shadows: [Shadow(color: color.withOpacity(0.5), blurRadius: 30)],
-      ),
-    );
-  }
+class _SensorTile extends StatelessWidget {
+  final bool filled;
+  final IconData icon;
+  final String label;
+  final String value;
+  final String unit;
+  final List<double> history;
+  final Color sparkColor;
 
-  Widget _sensorCard(String icon, String label, String value, String unit) {
+  const _SensorTile({
+    required this.filled,
+    required this.icon,
+    required this.label,
+    required this.value,
+    required this.unit,
+    required this.history,
+    required this.sparkColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
     return Container(
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
       decoration: BoxDecoration(
-        color: const Color(0xFF181c2a),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0x12ffffff)),
+        color: filled ? AppColors.pinkPale : AppColors.card,
+        borderRadius: BorderRadius.circular(18),
+        border: filled ? null : Border.all(color: AppColors.pinkPale, width: 1.4),
       ),
-      padding: const EdgeInsets.all(18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(icon, style: const TextStyle(fontSize: 22)),
+          Row(
+            children: [
+              Container(
+                width: 22,
+                height: 22,
+                decoration: BoxDecoration(color: AppColors.pinkPale, borderRadius: BorderRadius.circular(8)),
+                child: Icon(icon, size: 13, color: AppColors.pinkDeep),
+              ),
+              const SizedBox(width: 6),
+              Expanded(child: Text(label, style: AppText.label(size: 9.5, spacing: 1))),
+            ],
+          ),
+          const SizedBox(height: 9),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Text(value, style: AppText.mono(size: 21)),
+              const SizedBox(width: 4),
+            ],
+          ),
+          Text(unit, style: AppText.body(size: 10, color: AppColors.inkFaint)),
           const SizedBox(height: 8),
-          Text(label, style: TextStyle(color: Colors.white.withOpacity(0.4), fontSize: 10, letterSpacing: 1)),
-          const SizedBox(height: 4),
-          Text(value, style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.w800)),
-          Text(unit, style: TextStyle(color: Colors.white.withOpacity(0.35), fontSize: 11)),
+          Sparkline(values: history, color: sparkColor, height: 24),
         ],
+      ),
+    );
+  }
+}
+
+class _Pill extends StatelessWidget {
+  final String text;
+  final Color bg;
+  final Color fg;
+  final bool outline;
+  final bool mono;
+
+  const _Pill({required this.text, required this.bg, required this.fg, this.outline = false, this.mono = false});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: outline ? Border.all(color: AppColors.lineStrong, width: 1.4) : null,
+      ),
+      child: Text(
+        text,
+        style: mono ? AppText.mono(size: 11, color: fg) : AppText.label(size: 9.5, spacing: 0.8, color: fg),
       ),
     );
   }

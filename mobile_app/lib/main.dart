@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'screens/dashboard_screen.dart';
+import 'theme/app_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,13 +24,10 @@ class SheeldApp extends StatelessWidget {
       title: 'SHEELD',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF4f6ef7),
-          brightness: Brightness.dark,
-        ),
         useMaterial3: true,
-        fontFamily: 'SF Pro Display',
-        scaffoldBackgroundColor: const Color(0xFF0a0c12),
+        colorScheme: ColorScheme.fromSeed(seedColor: AppColors.pink, brightness: Brightness.light),
+        scaffoldBackgroundColor: AppColors.cream,
+        textTheme: GoogleFonts.soraTextTheme(),
       ),
       home: const DashboardScreen(),
     );
